@@ -13,10 +13,16 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+try:
+    from .recorded_track import RecordedTrackParseError, decode_recorded_track_blob
+except ImportError:
+    from recorded_track import RecordedTrackParseError, decode_recorded_track_blob  # type: ignore
+
 
 DATA_HEAD = 0xFF88FF88
 DATA_TAILE = 0xFF77FF77
 DEFAULT_TABLE_NAME = "mSignalProcEcho"
+RECORDED_TRACK_TABLE_NAME = "mTrackRawDataSaveV5"
 DEFAULT_CLASS_NAMES = ("uav", "bird", "clutter")
 PC_LEN = 129
 META_FEATURE_NAMES = (
@@ -69,6 +75,13 @@ class RadarSample:
     pc_row: int = 0
     pc_col: int = 0
     pc_ch: int = 0
+    source_table: str = ""
+    source_rowid: int | None = None
+    source_track_save_id: int | None = None
+    source_track_raw_id: int | None = None
+    source_track_id: int | None = None
+    source_track_point_index: int | None = None
+    source_echo_index: int | None = None
 
 
 class DClsEchoParseError(RuntimeError):
@@ -423,7 +436,99 @@ def _records_from_db_file(path: Path, require_label: bool, table_name: str = DEF
             sample_key = str(rowid)
         else:
             sample_key = f"rowid={rowid},id={rec_id}"
-        records.append(_record_from_decoded(decoded, raw_label, f"{path}#{sample_key}"))
+        record = _record_from_decoded(decoded, raw_label, f"{path}#{sample_key}")
+        record.source_table = table_name
+        record.source_rowid = int(rowid)
+        records.append(record)
+    return records
+
+
+def _records_from_recorded_track_db_file(
+    path: Path,
+    require_label: bool,
+    table_name: str = RECORDED_TRACK_TABLE_NAME,
+) -> list[RadarSample]:
+    conn = sqlite3.connect(str(path))
+    try:
+        if not _table_exists(conn, table_name):
+            return []
+        schema_rows = conn.execute(f"PRAGMA table_info({_quote_ident(table_name)})").fetchall()
+        cols = [str(row[1]) for row in schema_rows]
+        track_save_col = _pick_column(cols, ("_trackNbrSave", "trackNbrSave"))
+        track_raw_col = _pick_column(cols, ("_trackNbrRaw", "trackNbrRaw"))
+        track_type_col = _pick_column(cols, ("_trackType", "trackType", "type", "label"))
+        track_data_col = _pick_column(cols, ("_trackData", "trackData", "data"))
+        if track_data_col is None:
+            raise ValueError(f"Cannot detect track data column in '{table_name}', columns={cols}")
+        if require_label and track_type_col is None:
+            raise ValueError(f"Cannot detect label/type column in '{table_name}' for {path}")
+
+        selected = ["rowid"]
+        aliases = ["rowid"]
+        for alias, column in (
+            ("track_save", track_save_col),
+            ("track_raw", track_raw_col),
+            ("track_type", track_type_col),
+            ("track_data", track_data_col),
+        ):
+            if column is not None:
+                selected.append(_quote_ident(column))
+                aliases.append(alias)
+        sql = f"SELECT {', '.join(selected)} FROM {_quote_ident(table_name)} ORDER BY rowid"
+        rows = conn.execute(sql).fetchall()
+    finally:
+        conn.close()
+
+    records: list[RadarSample] = []
+    for row in rows:
+        values = dict(zip(aliases, row))
+        blob = values.get("track_data")
+        if blob is None:
+            continue
+        try:
+            echoes = decode_recorded_track_blob(blob)
+        except RecordedTrackParseError:
+            continue
+
+        source_rowid = int(values.get("rowid", 0) or 0)
+        track_save_id = int(values.get("track_save", 0) or 0)
+        track_raw_id = int(values.get("track_raw", 0) or 0)
+        raw_label = values.get("track_type") if require_label else None
+        for echo in echoes:
+            point_number = int(echo.track_point_index) + 1
+            echo_number = int(echo.echo_index) + 1
+            sample_id = (
+                f"{path}#rowid={source_rowid},track={track_save_id},"
+                f"point={point_number},echo={echo_number}"
+            )
+            records.append(
+                RadarSample(
+                    mtd_echo=_as_1d_float(echo.mtd_data),
+                    pc_echo=_as_1d_float(echo.pc_freq_data),
+                    label=canonical_label(raw_label) if raw_label is not None else None,
+                    sample_id=sample_id,
+                    range_m=float(echo.range_m),
+                    pw_us=float(echo.pw_us),
+                    prt_us=float(echo.prt_us),
+                    prt_nbr=float(echo.prt_nbr),
+                    pluse_band=50.0,
+                    sample_freq=50.0,
+                    mtd_row=int(echo.mtd_rows),
+                    mtd_col=int(echo.mtd_cols),
+                    mtd_ch=int(echo.mtd_channels),
+                    # Keep the same mapping as RGGlobalFunc::RFTransSPPnt2ClsEcho().
+                    pc_row=int(echo.pc_freq_cols),
+                    pc_col=int(echo.pc_freq_rows),
+                    pc_ch=int(echo.pc_freq_channels),
+                    source_table=table_name,
+                    source_rowid=source_rowid,
+                    source_track_save_id=track_save_id,
+                    source_track_raw_id=track_raw_id,
+                    source_track_id=int(echo.track_id),
+                    source_track_point_index=point_number,
+                    source_echo_index=echo_number,
+                )
+            )
     return records
 
 
@@ -571,8 +676,12 @@ def _db_contains_echo_table(path: Path, table_name: str = DEFAULT_TABLE_NAME) ->
         conn.close()
 
 
+def _db_contains_recorded_track_table(path: Path, table_name: str = RECORDED_TRACK_TABLE_NAME) -> bool:
+    return _db_contains_echo_table(path, table_name=table_name)
+
+
 def load_records(path: str | Path, require_label: bool = True) -> list[RadarSample]:
-    """Load samples from .npz files, SQLite DClsEcho DBs, or directories containing them."""
+    """Load NPZ, DClsEcho DB, or recorded V5 track DB samples."""
     p = Path(path).expanduser().resolve()
     if not p.exists():
         raise FileNotFoundError(p)
@@ -583,10 +692,15 @@ def load_records(path: str | Path, require_label: bool = True) -> list[RadarSamp
         )
         files = [
             f for f in files
-            if f.suffix.lower() == ".npz" or _db_contains_echo_table(f)
+            if f.suffix.lower() == ".npz"
+            or _db_contains_echo_table(f)
+            or _db_contains_recorded_track_table(f)
         ]
         if not files:
-            raise ValueError(f"no .npz files or SQLite files with table '{DEFAULT_TABLE_NAME}' found under {p}")
+            raise ValueError(
+                f"no .npz files or SQLite files with table '{DEFAULT_TABLE_NAME}' "
+                f"or '{RECORDED_TRACK_TABLE_NAME}' found under {p}"
+            )
         records: list[RadarSample] = []
         for file_path in files:
             records.extend(load_records(file_path, require_label=require_label))
@@ -598,9 +712,14 @@ def load_records(path: str | Path, require_label: bool = True) -> list[RadarSamp
     if suffix == ".npz":
         return _records_from_npz_file(p, require_label=require_label)
     if suffix in _DB_SUFFIXES:
-        records = _records_from_db_file(p, require_label=require_label)
+        if _db_contains_echo_table(p):
+            records = _records_from_db_file(p, require_label=require_label)
+        elif _db_contains_recorded_track_table(p):
+            records = _records_from_recorded_track_db_file(p, require_label=require_label)
+        else:
+            records = []
         if not records:
-            raise ValueError(f"no valid DClsEcho samples decoded from {p}")
+            raise ValueError(f"no valid radar echo samples decoded from {p}")
         return records
     raise ValueError(f"unsupported data file: {p}")
 

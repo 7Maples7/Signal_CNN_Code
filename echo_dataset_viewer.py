@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
+import json
 import threading
 import tkinter as tk
 from collections import Counter
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any
+from typing import Any, Mapping
 
 import matplotlib
 
@@ -37,9 +39,10 @@ try:
         canonical_label,
         load_records,
     )
+    from .infer import aggregate_track_results, infer_records, load_checkpoint
     from .model import RadarThreeBranchNet
     from .target_types import format_target_type
-    from .train import TrainConfig, train as train_model
+    from .train import TrainConfig, resolve_device, train as train_model
 except ImportError:
     from dataset import (  # type: ignore
         DEFAULT_META_FEATURE_NAMES,
@@ -48,9 +51,10 @@ except ImportError:
         canonical_label,
         load_records,
     )
+    from infer import aggregate_track_results, infer_records, load_checkpoint  # type: ignore
     from model import RadarThreeBranchNet  # type: ignore
     from target_types import format_target_type  # type: ignore
-    from train import TrainConfig, train as train_model  # type: ignore
+    from train import TrainConfig, resolve_device, train as train_model  # type: ignore
 
 
 META_DESCRIPTIONS = {
@@ -77,6 +81,48 @@ ACCENT_SOFT = "#d9edf5"
 BORDER = "#cbd8e3"
 SUCCESS = "#237a57"
 TREE_PREVIEW_LIMIT = 5000
+
+
+def _default_checkpoint_path() -> str:
+    candidate = Path(__file__).resolve().parent / "runs" / "gui_train" / "best.pth"
+    return str(candidate) if candidate.exists() else ""
+
+
+def _default_recorded_echo_path() -> str:
+    root = Path(__file__).resolve().parent
+    preferred = root / "识别核保存航迹_2026_07_27_15_12_59.db"
+    if preferred.exists():
+        return str(preferred)
+    matches = sorted(root.glob("识别核保存航迹_*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return str(matches[0]) if matches else ""
+
+
+def _format_optional_int(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _format_percent(value: Any) -> str:
+    try:
+        return f"{float(value) * 100.0:.2f}%"
+    except (TypeError, ValueError):
+        return ""
+
+
+def _format_range_span(item: dict[str, Any]) -> str:
+    min_value = item.get("range_min_m")
+    max_value = item.get("range_max_m")
+    mean_value = item.get("range_mean_m")
+    if min_value is None or max_value is None:
+        value = item.get("range_m")
+        return "" if value is None else f"{float(value):.1f}"
+    return f"{float(min_value):.1f}-{float(max_value):.1f} / 均值 {float(mean_value):.1f}"
+
+
+def _format_probability_list(probabilities: Mapping[str, float], limit: int | None = None) -> str:
+    rows = sorted(probabilities.items(), key=lambda item: float(item[1]), reverse=True)
+    if limit is not None:
+        rows = rows[:limit]
+    return ", ".join(f"{_display_label(label)}: {float(prob) * 100.0:.2f}%" for label, prob in rows)
 
 
 def _split_sample_id(sample_id: str) -> str:
@@ -240,8 +286,24 @@ class EchoDatasetViewer(tk.Tk):
         self.current_index = -1
         self.load_thread: threading.Thread | None = None
         self.train_thread: threading.Thread | None = None
+        self.infer_thread: threading.Thread | None = None
+        self.infer_busy = False
+        self.infer_model: Any | None = None
+        self.infer_device: Any | None = None
+        self.infer_device_name = ""
+        self.infer_id_to_label: dict[int, str] = {}
+        self.infer_meta_feature_names: list[str] | None = None
+        self.infer_checkpoint_path = ""
+        self.infer_data_path = ""
+        self.infer_records: list[RadarSample] = []
+        self.infer_results: list[dict[str, Any]] = []
+        self.infer_track_results: list[dict[str, Any]] = []
+        self._infer_echo_index_by_iid: dict[str, int] = {}
+        self._infer_track_index_by_iid: dict[str, int] = {}
 
         default_out = Path(__file__).resolve().parent / "runs" / "gui_train"
+        default_checkpoint = _default_checkpoint_path()
+        default_recorded_echo = _default_recorded_echo_path()
         self.path_var = tk.StringVar(value=initial_path)
         self.status_var = tk.StringVar(value="请选择数据集目录、split 目录或 .db/.sqlite/.npz 文件")
         self.index_var = tk.StringVar(value="1")
@@ -266,10 +328,23 @@ class EchoDatasetViewer(tk.Tk):
             name: tk.BooleanVar(value=name in DEFAULT_META_FEATURE_NAMES)
             for name in META_FEATURE_NAMES
         }
+        self.infer_checkpoint_var = tk.StringVar(value=default_checkpoint)
+        self.infer_data_var = tk.StringVar(value=default_recorded_echo or initial_path)
+        self.infer_device_var = tk.StringVar(value="auto")
+        self.infer_batch_size_var = tk.IntVar(value=32)
+        self.infer_weight_status_var = tk.StringVar(
+            value="已找到默认权重，点击“加载权重”" if default_checkpoint else "未加载权重"
+        )
+        self.infer_data_status_var = tk.StringVar(
+            value="已找到录制回波，点击“加载录制回波”" if (default_recorded_echo or initial_path) else "未加载回波数据"
+        )
+        self.infer_status_var = tk.StringVar(value="先加载权重和录制回波数据")
+        self.infer_summary_var = tk.StringVar(value="尚未识别")
 
         self._setup_theme()
         self._build_widgets()
         self._update_model_preview()
+        self._update_inference_start_state()
         if initial_path:
             self.after(200, self.load_dataset)
 
@@ -537,11 +612,16 @@ class EchoDatasetViewer(tk.Tk):
         notebook.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         viewer_tab = ttk.Frame(notebook, style="App.TFrame", padding=(0, 10, 0, 0))
         train_tab = ttk.Frame(notebook, style="App.TFrame", padding=(0, 10, 0, 0))
+        inference_tab = ttk.Frame(notebook, style="App.TFrame", padding=(0, 10, 0, 0))
+        self.notebook = notebook
+        self.viewer_tab = viewer_tab
         notebook.add(viewer_tab, text="数据查看")
         notebook.add(train_tab, text="模型训练")
 
+        notebook.add(inference_tab, text="回波识别")
         self._build_viewer_tab(viewer_tab)
         self._build_train_tab(train_tab)
+        self._build_inference_tab(inference_tab)
 
         status = ttk.Label(self, textvariable=self.status_var, anchor=tk.W, padding=(12, 7), style="Status.TLabel")
         status.pack(side=tk.BOTTOM, fill=tk.X)
@@ -807,6 +887,200 @@ class EchoDatasetViewer(tk.Tk):
         log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.train_log.configure(yscrollcommand=log_scroll.set)
 
+    def _build_inference_tab(self, parent: ttk.Frame) -> None:
+        paned = ttk.Panedwindow(parent, orient=tk.HORIZONTAL)
+        paned.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=8)
+
+        left = ttk.Frame(paned, width=520, style="App.TFrame")
+        right = ttk.Frame(paned, style="App.TFrame")
+        paned.add(left, weight=1)
+        paned.add(right, weight=4)
+
+        input_frame = ttk.LabelFrame(left, text="识别输入", padding=8)
+        input_frame.pack(side=tk.TOP, fill=tk.X)
+        input_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(input_frame, text="权重文件").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Entry(input_frame, textvariable=self.infer_checkpoint_var).grid(
+            row=0, column=1, sticky="ew", padx=(6, 4), pady=3
+        )
+        ttk.Button(input_frame, text="文件", command=self.choose_inference_checkpoint).grid(
+            row=0, column=2, sticky="ew", padx=2, pady=3
+        )
+        self.infer_load_checkpoint_button = ttk.Button(
+            input_frame,
+            text="加载权重",
+            command=self.load_inference_checkpoint,
+            style="Accent.TButton",
+        )
+        self.infer_load_checkpoint_button.grid(row=0, column=3, sticky="ew", padx=2, pady=3)
+
+        ttk.Label(input_frame, text="录制回波").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(input_frame, textvariable=self.infer_data_var).grid(
+            row=1, column=1, sticky="ew", padx=(6, 4), pady=3
+        )
+        ttk.Button(input_frame, text="文件", command=lambda: self.choose_inference_data(False)).grid(
+            row=1, column=2, sticky="ew", padx=2, pady=3
+        )
+        ttk.Button(input_frame, text="目录", command=lambda: self.choose_inference_data(True)).grid(
+            row=1, column=3, sticky="ew", padx=2, pady=3
+        )
+
+        ttk.Label(input_frame, text="device").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Combobox(
+            input_frame,
+            textvariable=self.infer_device_var,
+            values=("auto", "cpu", "cuda"),
+            state="readonly",
+            width=10,
+        ).grid(row=2, column=1, sticky="w", padx=(6, 4), pady=3)
+        ttk.Label(input_frame, text="batch").grid(row=2, column=2, sticky="e", padx=(8, 2), pady=3)
+        ttk.Entry(input_frame, textvariable=self.infer_batch_size_var, width=8).grid(
+            row=2, column=3, sticky="ew", padx=2, pady=3
+        )
+
+        status_frame = ttk.LabelFrame(left, text="加载状态", padding=8)
+        status_frame.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
+        ttk.Label(status_frame, textvariable=self.infer_weight_status_var, justify=tk.LEFT).pack(anchor=tk.W)
+        ttk.Label(status_frame, textvariable=self.infer_data_status_var, justify=tk.LEFT).pack(anchor=tk.W, pady=(4, 0))
+        ttk.Label(status_frame, textvariable=self.infer_status_var, style="Muted.TLabel", justify=tk.LEFT).pack(
+            anchor=tk.W,
+            pady=(4, 0),
+        )
+
+        action_frame = ttk.Frame(left, style="App.TFrame")
+        action_frame.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
+        self.infer_load_data_button = ttk.Button(
+            action_frame,
+            text="加载录制回波",
+            command=self.load_inference_data,
+            style="Accent.TButton",
+        )
+        self.infer_load_data_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.infer_start_button = ttk.Button(
+            action_frame,
+            text="开始识别",
+            command=self.start_inference,
+            style="Success.TButton",
+        )
+        self.infer_start_button.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+
+        summary_frame = ttk.LabelFrame(left, text="识别概览", padding=8)
+        summary_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(8, 0))
+        ttk.Label(summary_frame, textvariable=self.infer_summary_var, justify=tk.LEFT, wraplength=470).pack(
+            side=tk.TOP,
+            fill=tk.X,
+        )
+        export_frame = ttk.Frame(summary_frame, style="Panel.TFrame")
+        export_frame.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
+        self.infer_export_json_button = ttk.Button(export_frame, text="导出 JSON", command=self.export_inference_json)
+        self.infer_export_json_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.infer_export_csv_button = ttk.Button(export_frame, text="导出 CSV", command=self.export_inference_csv)
+        self.infer_export_csv_button.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+
+        result_book = ttk.Notebook(right)
+        result_book.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        track_tab = ttk.Frame(result_book, style="Panel.TFrame", padding=8)
+        echo_tab = ttk.Frame(result_book, style="Panel.TFrame", padding=8)
+        result_book.add(track_tab, text="航迹汇总")
+        result_book.add(echo_tab, text="回波明细")
+
+        track_columns = ("idx", "rowid", "track_save", "track_raw", "echoes", "pred", "score", "range")
+        self.infer_track_tree = ttk.Treeview(track_tab, columns=track_columns, show="headings", height=18)
+        track_headings = {
+            "idx": "序号",
+            "rowid": "rowid",
+            "track_save": "保存航迹",
+            "track_raw": "原始航迹",
+            "echoes": "回波数",
+            "pred": "识别结果",
+            "score": "置信度",
+            "range": "距离(m)",
+        }
+        track_widths = {
+            "idx": 58,
+            "rowid": 70,
+            "track_save": 90,
+            "track_raw": 90,
+            "echoes": 70,
+            "pred": 180,
+            "score": 82,
+            "range": 170,
+        }
+        for col in track_columns:
+            self.infer_track_tree.heading(col, text=track_headings[col])
+            self.infer_track_tree.column(col, width=track_widths[col], anchor=tk.CENTER, stretch=False)
+        track_scroll_y = ttk.Scrollbar(track_tab, orient=tk.VERTICAL, command=self.infer_track_tree.yview)
+        track_scroll_x = ttk.Scrollbar(track_tab, orient=tk.HORIZONTAL, command=self.infer_track_tree.xview)
+        self.infer_track_tree.configure(yscrollcommand=track_scroll_y.set, xscrollcommand=track_scroll_x.set)
+        self.infer_track_tree.grid(row=0, column=0, sticky="nsew")
+        track_scroll_y.grid(row=0, column=1, sticky="ns")
+        track_scroll_x.grid(row=1, column=0, sticky="ew")
+        track_tab.rowconfigure(0, weight=1)
+        track_tab.columnconfigure(0, weight=1)
+        self.infer_track_tree.tag_configure("even", background=TEXT_BG)
+        self.infer_track_tree.tag_configure("odd", background="#f2f7fb")
+        self.infer_track_tree.bind("<<TreeviewSelect>>", self.on_inference_track_select)
+
+        echo_columns = ("idx", "rowid", "track", "point", "echo", "range", "pred", "score", "probs")
+        self.infer_echo_tree = ttk.Treeview(echo_tab, columns=echo_columns, show="headings", height=18)
+        echo_headings = {
+            "idx": "序号",
+            "rowid": "rowid",
+            "track": "航迹",
+            "point": "点迹",
+            "echo": "回波",
+            "range": "距离(m)",
+            "pred": "识别结果",
+            "score": "置信度",
+            "probs": "概率",
+        }
+        echo_widths = {
+            "idx": 58,
+            "rowid": 70,
+            "track": 80,
+            "point": 70,
+            "echo": 60,
+            "range": 82,
+            "pred": 180,
+            "score": 82,
+            "probs": 420,
+        }
+        for col in echo_columns:
+            self.infer_echo_tree.heading(col, text=echo_headings[col])
+            self.infer_echo_tree.column(col, width=echo_widths[col], anchor=tk.CENTER, stretch=False)
+        echo_scroll_y = ttk.Scrollbar(echo_tab, orient=tk.VERTICAL, command=self.infer_echo_tree.yview)
+        echo_scroll_x = ttk.Scrollbar(echo_tab, orient=tk.HORIZONTAL, command=self.infer_echo_tree.xview)
+        self.infer_echo_tree.configure(yscrollcommand=echo_scroll_y.set, xscrollcommand=echo_scroll_x.set)
+        self.infer_echo_tree.grid(row=0, column=0, sticky="nsew")
+        echo_scroll_y.grid(row=0, column=1, sticky="ns")
+        echo_scroll_x.grid(row=1, column=0, sticky="ew")
+        echo_tab.rowconfigure(0, weight=1)
+        echo_tab.columnconfigure(0, weight=1)
+        self.infer_echo_tree.tag_configure("even", background=TEXT_BG)
+        self.infer_echo_tree.tag_configure("odd", background="#f2f7fb")
+        self.infer_echo_tree.bind("<<TreeviewSelect>>", self.on_inference_echo_select)
+        self.infer_echo_tree.bind("<Double-1>", self.open_selected_inference_echo)
+
+        detail_frame = ttk.LabelFrame(right, text="结果详情", padding=8)
+        detail_frame.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
+        self.infer_detail_text = tk.Text(detail_frame, height=8, wrap=tk.WORD)
+        self._style_text_widget(self.infer_detail_text)
+        self.infer_detail_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        detail_scroll = ttk.Scrollbar(detail_frame, orient=tk.VERTICAL, command=self.infer_detail_text.yview)
+        detail_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.infer_detail_text.configure(yscrollcommand=detail_scroll.set)
+
+        detail_actions = ttk.Frame(right, style="App.TFrame")
+        detail_actions.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
+        ttk.Button(detail_actions, text="查看选中回波波形", command=self.open_selected_inference_echo).pack(
+            side=tk.LEFT,
+            fill=tk.X,
+            expand=True,
+        )
+        self._clear_inference_results()
+
     def _path_row(
         self,
         parent: ttk.LabelFrame,
@@ -942,7 +1216,7 @@ class EchoDatasetViewer(tk.Tk):
             try:
                 records = load_records(path, require_label=require_label)
             except Exception as exc:  # noqa: BLE001 - UI diagnostic
-                self.after(0, lambda: self._finish_load_error(exc))
+                self.after(0, lambda error=exc: self._finish_load_error(error))
                 return
             self.after(0, lambda: self._finish_load_success(path, records))
 
@@ -1392,7 +1666,7 @@ class EchoDatasetViewer(tk.Tk):
                 with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
                     summary = train_model(cfg)
             except Exception as exc:  # noqa: BLE001 - UI diagnostic
-                self.after(0, lambda: self._finish_training_error(exc))
+                self.after(0, lambda error=exc: self._finish_training_error(error))
                 return
             self.after(0, lambda: self._finish_training_success(summary, cfg))
 
@@ -1427,6 +1701,489 @@ class EchoDatasetViewer(tk.Tk):
         self.train_log.configure(state=tk.NORMAL)
         self.train_log.delete("1.0", tk.END)
         self.train_log.configure(state=tk.NORMAL)
+
+    def choose_inference_checkpoint(self) -> None:
+        path = filedialog.askopenfilename(
+            title="选择识别权重",
+            filetypes=[
+                ("PyTorch weights", "*.pth *.pt"),
+                ("All files", "*.*"),
+            ],
+        )
+        if path:
+            self.infer_checkpoint_var.set(path)
+
+    def choose_inference_data(self, directory: bool) -> None:
+        if directory:
+            path = filedialog.askdirectory(title="选择录制回波目录")
+        else:
+            path = filedialog.askopenfilename(
+                title="选择录制回波数据",
+                filetypes=[
+                    ("Radar data", "*.db *.sqlite *.sqlite3 *.npz"),
+                    ("SQLite DB", "*.db *.sqlite *.sqlite3"),
+                    ("NPZ", "*.npz"),
+                    ("All files", "*.*"),
+                ],
+            )
+        if path:
+            self.infer_data_var.set(path)
+
+    def _set_inference_detail(self, text: str) -> None:
+        if not hasattr(self, "infer_detail_text"):
+            return
+        self.infer_detail_text.configure(state=tk.NORMAL)
+        self.infer_detail_text.delete("1.0", tk.END)
+        self.infer_detail_text.insert("1.0", text)
+        self.infer_detail_text.configure(state=tk.DISABLED)
+
+    def _clear_inference_results(self, message: str = "尚未识别") -> None:
+        self.infer_results = []
+        self.infer_track_results = []
+        self._infer_echo_index_by_iid = {}
+        self._infer_track_index_by_iid = {}
+        if hasattr(self, "infer_track_tree"):
+            for iid in self.infer_track_tree.get_children():
+                self.infer_track_tree.delete(iid)
+        if hasattr(self, "infer_echo_tree"):
+            for iid in self.infer_echo_tree.get_children():
+                self.infer_echo_tree.delete(iid)
+        self.infer_summary_var.set(message)
+        self._set_inference_detail("")
+        self._update_inference_start_state()
+
+    def _update_inference_start_state(self) -> None:
+        if not hasattr(self, "infer_start_button"):
+            return
+        normal_state = tk.DISABLED if self.infer_busy else tk.NORMAL
+        for name in ("infer_load_checkpoint_button", "infer_load_data_button"):
+            button = getattr(self, name, None)
+            if button is not None:
+                button.configure(state=normal_state)
+        can_start = (not self.infer_busy) and self.infer_model is not None and bool(self.infer_records)
+        self.infer_start_button.configure(state=tk.NORMAL if can_start else tk.DISABLED)
+        export_state = tk.NORMAL if ((not self.infer_busy) and self.infer_results) else tk.DISABLED
+        self.infer_export_json_button.configure(state=export_state)
+        self.infer_export_csv_button.configure(state=export_state)
+
+    def _set_inference_busy(self, busy: bool) -> None:
+        self.infer_busy = bool(busy)
+        self._update_inference_start_state()
+
+    def load_inference_checkpoint(self) -> None:
+        if self.infer_thread is not None and self.infer_thread.is_alive():
+            return
+        raw_path = self.infer_checkpoint_var.get().strip()
+        if not raw_path:
+            messagebox.showwarning("缺少权重", "请先选择 .pth/.pt 权重文件。")
+            return
+        path = Path(raw_path).expanduser().resolve()
+        if not path.exists():
+            messagebox.showerror("权重不存在", str(path))
+            return
+
+        self._set_inference_busy(True)
+        self.infer_weight_status_var.set("正在加载权重...")
+        self.infer_status_var.set("正在加载识别权重...")
+        self.status_var.set("正在加载识别权重...")
+
+        def worker() -> None:
+            try:
+                device = resolve_device(self.infer_device_var.get())
+                model, id_to_label, meta_feature_names = load_checkpoint(path, device)
+            except Exception as exc:  # noqa: BLE001 - UI diagnostic
+                self.after(0, lambda error=exc: self._finish_inference_checkpoint_error(error))
+                return
+            self.after(
+                0,
+                lambda: self._finish_inference_checkpoint_success(path, device, model, id_to_label, meta_feature_names),
+            )
+
+        self.infer_thread = threading.Thread(target=worker, daemon=True)
+        self.infer_thread.start()
+
+    def _finish_inference_checkpoint_error(self, exc: Exception) -> None:
+        self.infer_model = None
+        self.infer_device = None
+        self.infer_device_name = ""
+        self.infer_checkpoint_path = ""
+        self._set_inference_busy(False)
+        self.infer_weight_status_var.set("权重加载失败")
+        self.infer_status_var.set("权重加载失败")
+        self.status_var.set("识别权重加载失败")
+        messagebox.showerror("权重加载失败", str(exc))
+
+    def _finish_inference_checkpoint_success(
+        self,
+        path: Path,
+        device: Any,
+        model: Any,
+        id_to_label: Mapping[int, str],
+        meta_feature_names: Any,
+    ) -> None:
+        self.infer_model = model
+        self.infer_device = device
+        self.infer_device_name = self.infer_device_var.get()
+        self.infer_id_to_label = {int(key): str(value) for key, value in id_to_label.items()}
+        self.infer_meta_feature_names = list(meta_feature_names) if meta_feature_names else None
+        self.infer_checkpoint_path = str(path)
+        labels = ", ".join(_display_label(label) for _idx, label in sorted(self.infer_id_to_label.items()))
+        meta_text = ", ".join(self.infer_meta_feature_names or META_FEATURE_NAMES)
+        self._set_inference_busy(False)
+        self.infer_weight_status_var.set(f"权重已加载: {path.name}；device={device}")
+        self.infer_status_var.set(f"类别: {labels}\nmeta: {meta_text}")
+        self.status_var.set("识别权重加载完成")
+
+    def load_inference_data(self) -> None:
+        if self.infer_thread is not None and self.infer_thread.is_alive():
+            return
+        raw_path = self.infer_data_var.get().strip()
+        if not raw_path:
+            messagebox.showwarning("缺少回波数据", "请先选择录制回波 .db 文件或目录。")
+            return
+        path = Path(raw_path).expanduser().resolve()
+        if not path.exists():
+            messagebox.showerror("回波数据不存在", str(path))
+            return
+
+        self._set_inference_busy(True)
+        self.infer_data_status_var.set("正在加载录制回波...")
+        self.infer_status_var.set("正在解析录制回波数据...")
+        self.status_var.set("正在解析录制回波数据...")
+        self._clear_inference_results("数据加载中...")
+
+        def worker() -> None:
+            try:
+                records = load_records(path, require_label=False)
+            except Exception as exc:  # noqa: BLE001 - UI diagnostic
+                self.after(0, lambda error=exc: self._finish_inference_data_error(error))
+                return
+            self.after(0, lambda: self._finish_inference_data_success(path, records))
+
+        self.infer_thread = threading.Thread(target=worker, daemon=True)
+        self.infer_thread.start()
+
+    def _finish_inference_data_error(self, exc: Exception) -> None:
+        self.infer_records = []
+        self.infer_data_path = ""
+        self._set_inference_busy(False)
+        self.infer_data_status_var.set("回波数据加载失败")
+        self.infer_status_var.set("回波数据加载失败")
+        self.status_var.set("录制回波加载失败")
+        self._clear_inference_results("数据加载失败")
+        messagebox.showerror("回波数据加载失败", str(exc))
+
+    def _finish_inference_data_success(self, path: Path, records: list[RadarSample]) -> None:
+        self.infer_records = records
+        self.infer_data_path = str(path)
+        self._set_inference_busy(False)
+        track_keys = {
+            (rec.source_rowid, rec.source_track_save_id, rec.source_track_raw_id)
+            for rec in records
+        }
+        self.infer_data_status_var.set(f"回波数据已加载: {len(records)} 条回波，{len(track_keys)} 条航迹")
+        self.infer_status_var.set("可以开始识别")
+        self.status_var.set("录制回波加载完成")
+        self.infer_summary_var.set(
+            f"数据: {path}\n"
+            f"已加载回波: {len(records)} 条\n"
+            f"航迹: {len(track_keys)} 条\n"
+            f"点击“开始识别”运行当前权重。"
+        )
+
+    def start_inference(self) -> None:
+        if self.infer_thread is not None and self.infer_thread.is_alive():
+            return
+        if self.infer_model is None or self.infer_device is None:
+            messagebox.showwarning("权重未加载", "请先点击“加载权重”。")
+            return
+        if not self.infer_records:
+            messagebox.showwarning("回波数据未加载", "请先点击“加载录制回波”。")
+            return
+        if str(Path(self.infer_checkpoint_var.get()).expanduser().resolve()) != self.infer_checkpoint_path:
+            messagebox.showwarning("权重已变更", "权重路径已修改，请重新点击“加载权重”。")
+            return
+        if self.infer_device_name != self.infer_device_var.get():
+            messagebox.showwarning("device 已变更", "device 已修改，请重新点击“加载权重”。")
+            return
+        if str(Path(self.infer_data_var.get()).expanduser().resolve()) != self.infer_data_path:
+            messagebox.showwarning("数据已变更", "回波数据路径已修改，请重新点击“加载录制回波”。")
+            return
+        try:
+            batch_size = int(self.infer_batch_size_var.get())
+            if batch_size <= 0:
+                raise ValueError("batch 必须大于 0")
+        except Exception as exc:  # noqa: BLE001 - UI validation
+            messagebox.showerror("batch 参数错误", str(exc))
+            return
+
+        self._set_inference_busy(True)
+        self._clear_inference_results("识别中...")
+        self.infer_status_var.set(f"正在识别 0/{len(self.infer_records)}")
+        self.status_var.set("正在进行回波识别...")
+
+        def progress(done: int, total: int) -> None:
+            self.after(0, self.infer_status_var.set, f"正在识别 {done}/{total}")
+
+        def worker() -> None:
+            try:
+                results = infer_records(
+                    self.infer_records,
+                    self.infer_model,
+                    self.infer_id_to_label,
+                    self.infer_meta_feature_names,
+                    self.infer_device,
+                    batch_size=batch_size,
+                    progress_callback=progress,
+                )
+                track_results = aggregate_track_results(results)
+            except Exception as exc:  # noqa: BLE001 - UI diagnostic
+                self.after(0, lambda error=exc: self._finish_inference_error(error))
+                return
+            self.after(0, lambda: self._finish_inference_success(results, track_results))
+
+        self.infer_thread = threading.Thread(target=worker, daemon=True)
+        self.infer_thread.start()
+
+    def _finish_inference_error(self, exc: Exception) -> None:
+        self._set_inference_busy(False)
+        self.infer_status_var.set("识别失败")
+        self.status_var.set("回波识别失败")
+        self.infer_summary_var.set("识别失败")
+        messagebox.showerror("回波识别失败", str(exc))
+
+    def _finish_inference_success(self, results: list[dict[str, Any]], track_results: list[dict[str, Any]]) -> None:
+        self.infer_results = results
+        self.infer_track_results = track_results
+        self._populate_inference_results()
+        self._set_inference_busy(False)
+        self.infer_status_var.set("识别完成")
+        self.status_var.set(f"回波识别完成: {len(track_results)} 条航迹，{len(results)} 条回波")
+
+    def _populate_inference_results(self) -> None:
+        for iid in self.infer_track_tree.get_children():
+            self.infer_track_tree.delete(iid)
+        for iid in self.infer_echo_tree.get_children():
+            self.infer_echo_tree.delete(iid)
+        self._infer_track_index_by_iid = {}
+        self._infer_echo_index_by_iid = {}
+
+        for idx, item in enumerate(self.infer_track_results[:TREE_PREVIEW_LIMIT]):
+            iid = f"track_{idx}"
+            self._infer_track_index_by_iid[iid] = idx
+            self.infer_track_tree.insert(
+                "",
+                tk.END,
+                iid=iid,
+                values=(
+                    idx + 1,
+                    _format_optional_int(item.get("source_rowid")),
+                    _format_optional_int(item.get("track_save_id")),
+                    _format_optional_int(item.get("track_raw_id")),
+                    item.get("echo_count", 0),
+                    _display_label(item.get("pred_label")),
+                    _format_percent(item.get("score")),
+                    _format_range_span(item),
+                ),
+                tags=("odd" if idx % 2 else "even",),
+            )
+
+        for idx, item in enumerate(self.infer_results[:TREE_PREVIEW_LIMIT]):
+            iid = f"echo_{idx}"
+            self._infer_echo_index_by_iid[iid] = idx
+            self.infer_echo_tree.insert(
+                "",
+                tk.END,
+                iid=iid,
+                values=(
+                    idx + 1,
+                    _format_optional_int(item.get("source_rowid")),
+                    _format_optional_int(item.get("track_save_id")),
+                    _format_optional_int(item.get("track_point_index")),
+                    _format_optional_int(item.get("echo_index")),
+                    f"{float(item.get('range_m', 0.0)):.1f}",
+                    _display_label(item.get("pred_label")),
+                    _format_percent(item.get("score")),
+                    _format_probability_list(dict(item.get("probabilities", {})), limit=3),
+                ),
+                tags=("odd" if idx % 2 else "even",),
+            )
+
+        track_counts = Counter(_display_label(item.get("pred_label")) for item in self.infer_track_results)
+        echo_counts = Counter(_display_label(item.get("pred_label")) for item in self.infer_results)
+        self.infer_summary_var.set(
+            f"权重: {self.infer_checkpoint_path}\n"
+            f"数据: {self.infer_data_path}\n"
+            f"航迹识别: {len(self.infer_track_results)} 条；回波识别: {len(self.infer_results)} 条\n"
+            f"航迹结果统计: {dict(track_counts.most_common())}\n"
+            f"回波结果统计: {dict(echo_counts.most_common())}\n"
+            f"列表预览: 前 {min(len(self.infer_results), TREE_PREVIEW_LIMIT)} 条回波"
+        )
+        self._set_inference_detail("选择一条航迹或回波查看详细概率；双击回波可跳转到波形查看。")
+
+    def on_inference_track_select(self, _event: tk.Event) -> None:
+        selection = self.infer_track_tree.selection()
+        if not selection:
+            return
+        index = self._infer_track_index_by_iid.get(selection[0])
+        if index is None or index >= len(self.infer_track_results):
+            return
+        item = self.infer_track_results[index]
+        lines = [
+            f"航迹序号: {index + 1}",
+            f"rowid: {item.get('source_rowid')}",
+            f"保存航迹: {item.get('track_save_id')}",
+            f"原始航迹: {item.get('track_raw_id')}",
+            f"回波数: {item.get('echo_count')}",
+            f"点迹数: {item.get('track_point_count')}",
+            f"识别结果: {_display_label(item.get('pred_label'))}",
+            f"置信度: {_format_percent(item.get('score'))}",
+            f"距离: {_format_range_span(item)}",
+            "",
+            "平均概率:",
+            _format_probability_list(dict(item.get("probabilities", {}))),
+        ]
+        self._set_inference_detail("\n".join(lines))
+
+    def on_inference_echo_select(self, _event: tk.Event) -> None:
+        selection = self.infer_echo_tree.selection()
+        if not selection:
+            return
+        index = self._infer_echo_index_by_iid.get(selection[0])
+        if index is None or index >= len(self.infer_results):
+            return
+        item = self.infer_results[index]
+        lines = [
+            f"回波序号: {index + 1}",
+            f"sample_id: {item.get('sample_id', '')}",
+            f"rowid: {item.get('source_rowid')}",
+            f"保存航迹: {item.get('track_save_id')}",
+            f"原始航迹: {item.get('track_raw_id')}",
+            f"点迹: {item.get('track_point_index')}",
+            f"回波: {item.get('echo_index')}",
+            f"距离: {float(item.get('range_m', 0.0)):.3f} m",
+            f"识别结果: {_display_label(item.get('pred_label'))}",
+            f"置信度: {_format_percent(item.get('score'))}",
+            "",
+            "概率:",
+            _format_probability_list(dict(item.get("probabilities", {}))),
+        ]
+        self._set_inference_detail("\n".join(lines))
+
+    def _selected_inference_echo_index(self) -> int | None:
+        echo_selection = self.infer_echo_tree.selection()
+        if echo_selection:
+            index = self._infer_echo_index_by_iid.get(echo_selection[0])
+            if index is not None:
+                return index
+        track_selection = self.infer_track_tree.selection()
+        if not track_selection:
+            return None
+        track_index = self._infer_track_index_by_iid.get(track_selection[0])
+        if track_index is None or track_index >= len(self.infer_track_results):
+            return None
+        track = self.infer_track_results[track_index]
+        for idx, item in enumerate(self.infer_results):
+            if (
+                item.get("source_rowid") == track.get("source_rowid")
+                and item.get("track_save_id") == track.get("track_save_id")
+                and item.get("track_raw_id") == track.get("track_raw_id")
+            ):
+                return idx
+        return None
+
+    def open_selected_inference_echo(self, _event: tk.Event | None = None) -> None:
+        index = self._selected_inference_echo_index()
+        if index is None or index >= len(self.infer_records):
+            messagebox.showwarning("未选择回波", "请先在“回波明细”中选择一条回波。")
+            return
+        self.records = list(self.infer_records)
+        self.current_index = 0 if self.records else -1
+        self.path_var.set(self.infer_data_path)
+        self.no_label_var.set(True)
+        self._populate_summary(self.infer_data_path)
+        self.refresh_range_distribution(show_errors=False)
+        self._populate_tree()
+        if hasattr(self, "notebook") and hasattr(self, "viewer_tab"):
+            self.notebook.select(self.viewer_tab)
+        self.show_record(index)
+
+    def _inference_export_payload(self) -> dict[str, Any]:
+        return {
+            "checkpoint": self.infer_checkpoint_path,
+            "input": self.infer_data_path,
+            "track_results": self.infer_track_results,
+            "echo_results": self.infer_results,
+        }
+
+    def export_inference_json(self) -> None:
+        if not self.infer_results:
+            messagebox.showwarning("没有结果", "请先完成一次回波识别。")
+            return
+        default_name = "回波识别结果.json"
+        if self.infer_data_path:
+            default_name = f"{Path(self.infer_data_path).stem}_识别结果.json"
+        path = filedialog.asksaveasfilename(
+            title="导出识别结果 JSON",
+            defaultextension=".json",
+            initialfile=default_name,
+            filetypes=[("JSON", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        output_path = Path(path).expanduser().resolve()
+        output_path.write_text(json.dumps(self._inference_export_payload(), ensure_ascii=False, indent=2), encoding="utf-8")
+        self.status_var.set(f"识别结果已导出: {output_path}")
+
+    def export_inference_csv(self) -> None:
+        if not self.infer_results:
+            messagebox.showwarning("没有结果", "请先完成一次回波识别。")
+            return
+        default_name = "回波识别明细.csv"
+        if self.infer_data_path:
+            default_name = f"{Path(self.infer_data_path).stem}_识别明细.csv"
+        path = filedialog.asksaveasfilename(
+            title="导出识别明细 CSV",
+            defaultextension=".csv",
+            initialfile=default_name,
+            filetypes=[("CSV", "*.csv"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        labels: list[str] = []
+        for item in self.infer_results:
+            for label in dict(item.get("probabilities", {})):
+                if label not in labels:
+                    labels.append(label)
+        fieldnames = [
+            "sample_id",
+            "source_rowid",
+            "track_save_id",
+            "track_raw_id",
+            "track_point_index",
+            "echo_index",
+            "range_m",
+            "pred_id",
+            "pred_label",
+            "score",
+            *[f"prob_{label}" for label in labels],
+        ]
+        output_path = Path(path).expanduser().resolve()
+        with output_path.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for item in self.infer_results:
+                probabilities = dict(item.get("probabilities", {}))
+                row = {field: item.get(field, "") for field in fieldnames}
+                row["source_rowid"] = item.get("source_rowid", "")
+                row["track_save_id"] = item.get("track_save_id", "")
+                row["track_raw_id"] = item.get("track_raw_id", "")
+                row["track_point_index"] = item.get("track_point_index", "")
+                row["echo_index"] = item.get("echo_index", "")
+                for label in labels:
+                    row[f"prob_{label}"] = probabilities.get(label, 0.0)
+                writer.writerow(row)
+        self.status_var.set(f"识别明细已导出: {output_path}")
 
 
 def parse_args() -> argparse.Namespace:
